@@ -18,6 +18,8 @@
     images: [],
     annotations: [], // shapes in image pixel coordinates, each tagged with its slice index
     drawing: null,
+    moving: null,    // { ann, from, start } while a circle or box is being dragged
+    history: [],     // undo stack: { kind: 'add' | 'move' | 'clear', ... }
     tool: 'brush',
     color: '#ff3b30',
     size: 3,
@@ -97,6 +99,8 @@
     const scan = state.scans[state.index];
     state.annotations = [];
     state.drawing = null;
+    state.moving = null;
+    state.history = [];
     state.images = scan.slices.map((src) => {
       const img = new Image();
       img.src = src;
@@ -117,12 +121,23 @@
       await imageReady(img);
       canvas.width = img.naturalWidth;
       canvas.height = img.naturalHeight;
+      fitCanvas();
     } catch {
       $('task-error').textContent = 'Could not load this scan. Please refresh the page.';
     }
     state.scanStart = performance.now();
     render();
   }
+
+  // Scale the canvas up (or down) to fill the viewer; marks are still stored in image pixels.
+  function fitCanvas() {
+    const maxW = canvas.parentElement.clientWidth;
+    const maxH = window.innerHeight * 0.72;
+    const scale = Math.min(maxW / canvas.width, maxH / canvas.height);
+    canvas.style.width = `${Math.floor(canvas.width * scale)}px`;
+    canvas.style.height = `${Math.floor(canvas.height * scale)}px`;
+  }
+  window.addEventListener('resize', () => state.images.length && fitCanvas());
 
   function drawShape(a) {
     ctx.save();
@@ -164,6 +179,7 @@
   function setSlice(i) {
     const next = Math.max(0, Math.min(state.images.length - 1, i));
     if (next === state.slice) return;
+    finishMove();
     state.slice = next;
     state.drawing = null;
     render();
@@ -197,11 +213,42 @@
     return [round(((e.clientX - r.left) * canvas.width) / r.width), round(((e.clientY - r.top) * canvas.height) / r.height)];
   }
 
+  // Topmost circle or box on the current slice under (x, y), with a few screen pixels of slack.
+  function hitTest(x, y) {
+    const tol = (6 * canvas.width) / canvas.getBoundingClientRect().width;
+    for (let i = state.annotations.length - 1; i >= 0; i--) {
+      const a = state.annotations[i];
+      if (a.slice !== state.slice) continue;
+      if (a.type === 'circle' && Math.hypot(x - a.cx, y - a.cy) <= a.r + tol) return a;
+      if (a.type === 'rect' && x >= a.x - tol && x <= a.x + a.w + tol && y >= a.y - tol && y <= a.y + a.h + tol) return a;
+    }
+    return null;
+  }
+
+  const position = (a) => (a.type === 'circle' ? { cx: a.cx, cy: a.cy } : { x: a.x, y: a.y });
+
+  function finishMove() {
+    const m = state.moving;
+    if (!m) return;
+    state.moving = null;
+    canvas.style.cursor = '';
+    const to = position(m.ann);
+    if (Object.keys(to).some((k) => to[k] !== m.from[k])) state.history.push({ kind: 'move', ann: m.ann, from: m.from });
+    render();
+  }
+
   canvas.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
     canvas.setPointerCapture(e.pointerId);
-    $('no-tumor').checked = false;
     const [x, y] = toImage(e);
+    // With the Circle or Box tool, pressing on an existing circle or box drags it instead of drawing.
+    const hit = state.tool !== 'brush' && hitTest(x, y);
+    if (hit) {
+      state.moving = { ann: hit, from: position(hit), start: [x, y] };
+      canvas.style.cursor = 'grabbing';
+      return;
+    }
+    $('no-tumor').checked = false;
     const base = { slice: state.slice, color: state.color, size: state.size, t: Math.round(performance.now() - state.scanStart) };
     if (state.tool === 'brush') state.drawing = { type: 'freehand', points: [[x, y]], ...base };
     else if (state.tool === 'circle') state.drawing = { type: 'circle', cx: x, cy: y, r: 0, ...base };
@@ -210,9 +257,20 @@
   });
 
   canvas.addEventListener('pointermove', (e) => {
-    const d = state.drawing;
-    if (!d) return;
     const [x, y] = toImage(e);
+    const m = state.moving;
+    if (m) {
+      const [dx, dy] = [x - m.start[0], y - m.start[1]];
+      if (m.ann.type === 'circle') Object.assign(m.ann, { cx: round(m.from.cx + dx), cy: round(m.from.cy + dy) });
+      else Object.assign(m.ann, { x: round(m.from.x + dx), y: round(m.from.y + dy) });
+      render();
+      return;
+    }
+    const d = state.drawing;
+    if (!d) {
+      canvas.style.cursor = state.tool !== 'brush' && hitTest(x, y) ? 'move' : '';
+      return;
+    }
     if (d.type === 'freehand') d.points.push([x, y]);
     else if (d.type === 'circle') d.r = round(Math.hypot(x - d.cx, y - d.cy));
     else {
@@ -225,13 +283,17 @@
   });
 
   function endStroke() {
+    if (state.moving) return finishMove();
     const d = state.drawing;
     if (!d) return;
     state.drawing = null;
     delete d._sx;
     delete d._sy;
     const big = d.type === 'freehand' || (d.type === 'circle' ? d.r >= 2 : d.w >= 2 && d.h >= 2);
-    if (big) state.annotations.push(d);
+    if (big) {
+      state.annotations.push(d);
+      state.history.push({ kind: 'add', ann: d });
+    }
     render();
   }
   canvas.addEventListener('pointerup', endStroke);
@@ -252,13 +314,21 @@
   $('color-custom').addEventListener('input', (e) => setColor(e.target.value, null));
   $('size').addEventListener('input', (e) => (state.size = +e.target.value));
 
+  // Undo reverses the last add, move or clear, and jumps to the slice it happened on.
   $('btn-undo').onclick = () => {
-    const last = state.annotations.pop();
-    if (last) state.slice = last.slice;
+    const op = state.history.pop();
+    if (!op) return;
+    if (op.kind === 'add') state.annotations = state.annotations.filter((a) => a !== op.ann);
+    else if (op.kind === 'move') Object.assign(op.ann, op.from);
+    else if (op.kind === 'clear') state.annotations.push(...op.removed);
+    state.slice = op.kind === 'clear' ? op.slice : op.ann.slice;
     render();
   };
   $('btn-clear').onclick = () => {
+    const removed = state.annotations.filter((a) => a.slice === state.slice);
+    if (!removed.length) return;
     state.annotations = state.annotations.filter((a) => a.slice !== state.slice);
+    state.history.push({ kind: 'clear', removed, slice: state.slice });
     render();
   };
 
@@ -266,6 +336,7 @@
     if (!e.target.checked || !state.annotations.length) return;
     if (confirm('This will remove all marks you made on this scan. Continue?')) {
       state.annotations = [];
+      state.history = [];
       render();
     } else {
       e.target.checked = false;
