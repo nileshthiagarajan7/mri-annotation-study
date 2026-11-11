@@ -12,6 +12,17 @@ npm start                   # http://localhost:3000
 
 Without `DATABASE_URL` set, data is saved to `data/local-db.json`.
 
+## Tests
+
+```bash
+npm test                                             # file store only
+TEST_DATABASE_URL=postgres://... npm test            # also runs every test against Postgres
+```
+
+To run Postgres locally: `docker run --rm -e POSTGRES_PASSWORD=test -p 55432:5432 postgres:16`, then use `TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres`. **Never point `TEST_DATABASE_URL` at the real study database: the tests wipe it.**
+
+GitHub Actions runs both on every push and pull request.
+
 ## Adding real scans
 
 Each folder in `public/scans/` is one scan, and the images in it are its slices, sorted by filename (`000.png`, `001.png`, …).
