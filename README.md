@@ -1,8 +1,21 @@
 # MRI Tumor Annotation Study
 
-A Prolific-ready web app for crowdsourcing tumor localization on MRI. Each scan is split across many participants: every participant sees **one slice** from each of a few scans, marks any tumor with a brush, circle or box (circles and boxes can be dragged to move them), rates their confidence, and is sent back to Prolific. Combining everyone's answers covers every slice of every scan.
+A Prolific-ready web app for crowdsourcing tumor localization on MRI. Each scan is split across many participants: every participant sees **one slice** from each of a few scans, marks the tumor, rates their confidence, and is sent back to Prolific. Combining everyone's answers covers every slice of every scan.
 
-Every mark is stored in image-pixel coordinates (x, y) plus the slice index (z) of the image the participant saw.
+## What participants do and what gets stored
+
+Each answer is a **pixel mask**: the set of pixels the participant marked as tumor. What's shaded red on screen is exactly what's saved.
+
+| Tool | What it does |
+|---|---|
+| **Brush** | Paints pixels. |
+| **Circle / Box** | Everything inside counts. Drag the middle to move it, or a handle to resize it (boxes keep their aspect ratio). |
+| **Eraser** | Removes brush paint. Clicking a circle or box outline with it deletes the shape. |
+| **Undo** (Ctrl/⌘+Z), **Clear** | Undo every kind of edit. |
+
+**Brush wins:** a circle or box with brush paint inside is shown as a dashed guide and isn't counted, so only the brushing inside it is saved. That lets people circle roughly and then paint precisely. There is one mark colour.
+
+So: `mask = brush paint ∪ (circles/boxes with no brush paint inside)`. The shapes are saved too, each flagged `counted: true/false`, for analysis.
 
 ## Run locally
 
@@ -72,7 +85,14 @@ The current test scans are two BraTS-PED cases (`scan_meta/` shows which is whic
 
 Exports need basic auth. The username can be anything, and the password is `ADMIN_PASSWORD`.
 
-- `https://<your-domain>/admin/export.csv`: one row per mark, with `z_slice` (the slice the participant saw), `centroid_x` and `centroid_y`, the bounding box, and the full geometry as JSON. Slices marked "no tumor" get one row with `z_slice` filled in and empty geometry. `num_slices` is the scan's total slice count.
+- `https://<your-domain>/admin/export.csv`: **one row per answer** (one image shown to one participant).
+  - `z_slice`: the slice the participant saw. `num_slices` is the scan's total slice count.
+  - `area_px`, `centroid_x`, `centroid_y`, and `bbox_x0`..`bbox_y1` (inclusive): computed from the mask, in pixel indices.
+  - `mask_rle`: the mask itself, as space-separated run lengths over the image in row-major order, **starting with a run of unmarked pixels**: `zeros ones zeros ones …`. Pixel `(x, y)` has index `y * image_width + x`. For example, `32 3 7 3 55` on a 10×10 image marks pixels 32–34 and 42–44.
+  - `shapes_json`: the circles and boxes drawn, with `counted`.
+  - "No tumor" answers have `area_px` 0 and empty geometry.
+  - Answers saved before masks existed have an empty `area_px` and their old shapes in `shapes_json`.
+- To decode a mask in Python: `m = np.repeat(np.arange(len(runs)) % 2, runs).reshape(h, w)`. To put it back into the scan volume: `voxel (i, j, k) = (x, h - 1 - y, z_slice)`.
 - `https://<your-domain>/admin/export.json`: all the raw data, including every brush point.
 
 Participants opened outside Prolific get a `TEST_…` ID, so filter those rows out. To delete them before launch, run this in Railway's Postgres **Data** tab:

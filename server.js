@@ -4,23 +4,40 @@ const path = require('path');
 const crypto = require('crypto');
 const createStore = require('./store');
 const { taskKey } = createStore;
-const { validateResponse } = require('./validate');
+const { validateResponse, summarizeMask } = require('./validate');
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|svg)$/i;
 
+// Width and height from a PNG header, or null for other formats.
+function pngSize(file) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(24);
+    fs.readSync(fd, buf, 0, 24, 0);
+    if (buf.readUInt32BE(0) !== 0x89504e47) return null;
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 // Each subfolder of the scans dir is one scan; its images (sorted naturally) are the slices.
+// `sizes` holds each slice's pixel size (PNG only), used to check that saved masks match the image.
 function discoverScans(scansDir) {
   if (!fs.existsSync(scansDir)) return [];
   return fs
     .readdirSync(scansDir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => {
-      const slices = fs
+      const files = fs
         .readdirSync(path.join(scansDir, d.name))
         .filter((f) => IMAGE_EXT.test(f))
-        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-        .map((f) => `/scans/${encodeURIComponent(d.name)}/${encodeURIComponent(f)}`);
-      return { id: d.name, slices };
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      return {
+        id: d.name,
+        slices: files.map((f) => `/scans/${encodeURIComponent(d.name)}/${encodeURIComponent(f)}`),
+        sizes: files.map((f) => pngSize(path.join(scansDir, d.name, f))),
+      };
     })
     .filter((s) => s.slices.length > 0);
 }
@@ -50,20 +67,6 @@ function adminAuth(adminPassword) {
       .status(401)
       .send(adminPassword ? 'Unauthorized' : 'Set ADMIN_PASSWORD to enable exports');
   };
-}
-
-// Summary geometry for each annotation, in image pixel coordinates; z is the 0-based slice index.
-function summarize(a) {
-  if (a.type === 'freehand' && Array.isArray(a.points) && a.points.length) {
-    const xs = a.points.map((p) => p[0]);
-    const ys = a.points.map((p) => p[1]);
-    const cx = xs.reduce((s, v) => s + v, 0) / xs.length;
-    const cy = ys.reduce((s, v) => s + v, 0) / ys.length;
-    return { cx, cy, x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
-  }
-  if (a.type === 'circle') return { cx: a.cx, cy: a.cy, x0: a.cx - a.r, y0: a.cy - a.r, x1: a.cx + a.r, y1: a.cy + a.r };
-  if (a.type === 'rect') return { cx: a.x + a.w / 2, cy: a.y + a.h / 2, x0: a.x, y0: a.y, x1: a.x + a.w, y1: a.y + a.h };
-  return {};
 }
 
 function csvCell(v) {
@@ -138,16 +141,14 @@ function createApp({
     if (!task) return res.status(400).json({ error: 'Scan not assigned to participant' });
     if (p.completed_at) return res.status(409).json({ error: 'Already completed' });
 
-    // The participant sees a single image, so marks arrive on slice 0. Store the real slice index.
-    const result = validateResponse(req.body, 1);
+    const result = validateResponse(req.body);
     if (result.error) return res.status(400).json({ error: result.error });
-    const value = {
-      ...result.value,
-      slice: task.slice,
-      numSlices: scansById[scanId].slices.length,
-      annotations: result.value.annotations.map((a) => ({ ...a, slice: task.slice })),
-    };
-    await store.saveResponse(pid, scanId, value);
+    const size = scansById[scanId].sizes?.[task.slice];
+    if (size && (size.width !== result.value.imageWidth || size.height !== result.value.imageHeight)) {
+      return res.status(400).json({ error: 'mask size does not match the image' });
+    }
+    // Store the real slice index of the image the participant saw.
+    await store.saveResponse(pid, scanId, { ...result.value, slice: task.slice, numSlices: scansById[scanId].slices.length });
     res.json({ status: 'ok' });
   });
 
@@ -168,26 +169,25 @@ function createApp({
     res.attachment('annotations.json').json(await store.exportAll());
   });
 
-  // One row per annotation (or one row per scan marked "no tumor"), with centroid x/y and slice z.
-  // z_slice is the slice the participant was shown, so "no tumor" rows have it too.
+  // One row per answer (one image shown to one participant). The mask is the pixels marked as tumor;
+  // centroid and bounding box are in pixel indices; z_slice is the slice that was shown.
   app.get('/admin/export.csv', requireAdmin, async (req, res) => {
     const header = [
-      'pid', 'study_id', 'session_id', 'scan_id', 'no_tumor', 'confidence', 'time_spent_ms',
-      'image_width', 'image_height', 'num_slices', 'annotation_index', 'type', 'color', 'stroke_size',
-      'z_slice', 'centroid_x', 'centroid_y', 'bbox_x0', 'bbox_y0', 'bbox_x1', 'bbox_y1', 'geometry_json', 'saved_at',
+      'pid', 'study_id', 'session_id', 'scan_id', 'z_slice', 'no_tumor', 'confidence', 'time_spent_ms',
+      'image_width', 'image_height', 'num_slices', 'area_px', 'centroid_x', 'centroid_y',
+      'bbox_x0', 'bbox_y0', 'bbox_x1', 'bbox_y1', 'mask_rle', 'shapes_json', 'saved_at',
     ];
     const lines = [header.join(',')];
     for (const r of await store.exportAll()) {
       const d = r.data;
-      const base = [r.pid, r.study_id, r.session_id, r.scan_id, d.noTumor, d.confidence, d.timeSpentMs, d.imageWidth, d.imageHeight, d.numSlices];
-      const anns = Array.isArray(d.annotations) && d.annotations.length ? d.annotations : [null];
-      anns.forEach((a, i) => {
-        const g = a ? summarize(a) : {};
-        const row = a
-          ? [...base, i, a.type, a.color, a.size, a.slice, g.cx, g.cy, g.x0, g.y0, g.x1, g.y1, JSON.stringify(a), r.created_at]
-          : [...base, '', '', '', '', d.slice, '', '', '', '', '', '', '', r.created_at];
-        lines.push(row.map(csvCell).join(','));
-      });
+      // Answers saved before masks existed have `annotations` instead; export those shapes as-is.
+      const m = Array.isArray(d.mask) ? summarizeMask(d.mask, d.imageWidth) : null;
+      const row = [
+        r.pid, r.study_id, r.session_id, r.scan_id, d.slice, d.noTumor, d.confidence, d.timeSpentMs,
+        d.imageWidth, d.imageHeight, d.numSlices, m?.area, m?.cx, m?.cy, m?.x0, m?.y0, m?.x1, m?.y1,
+        m ? d.mask.join(' ') : '', JSON.stringify(d.shapes ?? d.annotations ?? []), r.created_at,
+      ];
+      lines.push(row.map(csvCell).join(','));
     }
     res.attachment('annotations.csv').type('text/csv').send(lines.join('\n'));
   });
@@ -230,4 +230,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createApp, discoverScans, summarize, csvCell };
+module.exports = { createApp, discoverScans, csvCell };
