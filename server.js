@@ -3,24 +3,19 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const createStore = require('./store');
+const { validateResponse } = require('./validate');
 
-const PORT = process.env.PORT || 3000;
-const COMPLETION_CODE = process.env.PROLIFIC_COMPLETION_CODE || 'REPLACE_ME';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
-const SCANS_PER_PARTICIPANT = parseInt(process.env.SCANS_PER_PARTICIPANT || '5', 10);
-
-const SCANS_DIR = path.join(__dirname, 'public', 'scans');
 const IMAGE_EXT = /\.(png|jpe?g|webp|svg)$/i;
 
-// Each subfolder of public/scans is one scan; its images (sorted naturally) are the slices.
-function discoverScans() {
-  if (!fs.existsSync(SCANS_DIR)) return [];
+// Each subfolder of the scans dir is one scan; its images (sorted naturally) are the slices.
+function discoverScans(scansDir) {
+  if (!fs.existsSync(scansDir)) return [];
   return fs
-    .readdirSync(SCANS_DIR, { withFileTypes: true })
+    .readdirSync(scansDir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => {
       const slices = fs
-        .readdirSync(path.join(SCANS_DIR, d.name))
+        .readdirSync(path.join(scansDir, d.name))
         .filter((f) => IMAGE_EXT.test(f))
         .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
         .map((f) => `/scans/${encodeURIComponent(d.name)}/${encodeURIComponent(f)}`);
@@ -28,9 +23,6 @@ function discoverScans() {
     })
     .filter((s) => s.slices.length > 0);
 }
-
-const SCANS = discoverScans();
-const SCANS_BY_ID = Object.fromEntries(SCANS.map((s) => [s.id, s]));
 
 function shuffle(arr) {
   const a = [...arr];
@@ -41,34 +33,29 @@ function shuffle(arr) {
   return a;
 }
 
-// Give each participant the least-assigned scans (random tie-break) so coverage stays even.
-async function assignScans(store) {
-  const counts = await store.assignmentCounts();
-  const picked = shuffle(SCANS.map((s) => s.id))
-    .sort((a, b) => (counts[a] || 0) - (counts[b] || 0))
-    .slice(0, SCANS_PER_PARTICIPANT);
-  return shuffle(picked);
-}
-
 const cleanId = (v) => (typeof v === 'string' ? v.trim().slice(0, 128) : '');
 
-function requireAdmin(req, res, next) {
-  const [scheme, encoded] = (req.headers.authorization || '').split(' ');
-  const password = scheme === 'Basic' && encoded ? Buffer.from(encoded, 'base64').toString().split(':').slice(1).join(':') : '';
-  const ok =
-    ADMIN_PASSWORD &&
-    password.length === ADMIN_PASSWORD.length &&
-    crypto.timingSafeEqual(Buffer.from(password), Buffer.from(ADMIN_PASSWORD));
-  if (ok) return next();
-  res.set('WWW-Authenticate', 'Basic realm="admin"').status(401).send(ADMIN_PASSWORD ? 'Unauthorized' : 'Set ADMIN_PASSWORD to enable exports');
+function adminAuth(adminPassword) {
+  return function requireAdmin(req, res, next) {
+    const [scheme, encoded] = (req.headers.authorization || '').split(' ');
+    const password =
+      scheme === 'Basic' && encoded ? Buffer.from(encoded, 'base64').toString().split(':').slice(1).join(':') : '';
+    const a = Buffer.from(password);
+    const b = Buffer.from(adminPassword);
+    const ok = adminPassword && a.length === b.length && crypto.timingSafeEqual(a, b);
+    if (ok) return next();
+    res
+      .set('WWW-Authenticate', 'Basic realm="admin"')
+      .status(401)
+      .send(adminPassword ? 'Unauthorized' : 'Set ADMIN_PASSWORD to enable exports');
+  };
 }
 
 // Summary geometry for each annotation, in image pixel coordinates; z is the 0-based slice index.
 function summarize(a) {
-  let xs, ys;
-  if (a.type === 'freehand') {
-    xs = a.points.map((p) => p[0]);
-    ys = a.points.map((p) => p[1]);
+  if (a.type === 'freehand' && Array.isArray(a.points) && a.points.length) {
+    const xs = a.points.map((p) => p[0]);
+    const ys = a.points.map((p) => p[1]);
     const cx = xs.reduce((s, v) => s + v, 0) / xs.length;
     const cy = ys.reduce((s, v) => s + v, 0) / ys.length;
     return { cx, cy, x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
@@ -84,9 +71,17 @@ function csvCell(v) {
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-async function main() {
-  const store = createStore();
-  await store.init();
+function createApp({ store, scans, completionCode = 'REPLACE_ME', adminPassword = '', scansPerParticipant = 5 }) {
+  const scansById = Object.fromEntries(scans.map((s) => [s.id, s]));
+
+  // Give each participant the least-assigned scans (random tie-break) so coverage stays even.
+  async function assignScans() {
+    const counts = await store.assignmentCounts();
+    const picked = shuffle(scans.map((s) => s.id))
+      .sort((a, b) => (counts[a] || 0) - (counts[b] || 0))
+      .slice(0, scansPerParticipant);
+    return shuffle(picked);
+  }
 
   const app = express();
   app.use(express.json({ limit: '5mb' }));
@@ -103,13 +98,13 @@ async function main() {
         pid,
         study_id: cleanId(req.body.studyId),
         session_id: cleanId(req.body.sessionId),
-        scans: await assignScans(store),
+        scans: await assignScans(),
         user_agent: (req.headers['user-agent'] || '').slice(0, 512),
       });
       p = await store.getParticipant(pid);
     }
-    const scans = p.scans.map((id) => SCANS_BY_ID[id]).filter(Boolean);
-    res.json({ status: 'ok', scans, done: p.done });
+    const assigned = p.scans.map((id) => scansById[id]).filter(Boolean);
+    res.json({ status: 'ok', scans: assigned, done: p.done });
   });
 
   app.post('/api/annotation', async (req, res) => {
@@ -117,20 +112,14 @@ async function main() {
     const scanId = cleanId(req.body.scanId);
     const p = pid && (await store.getParticipant(pid));
     if (!p) return res.status(404).json({ error: 'Unknown participant' });
-    if (!p.scans.includes(scanId)) return res.status(400).json({ error: 'Scan not assigned to participant' });
+    if (!p.scans.includes(scanId) || !scansById[scanId]) {
+      return res.status(400).json({ error: 'Scan not assigned to participant' });
+    }
     if (p.completed_at) return res.status(409).json({ error: 'Already completed' });
 
-    const { noTumor, confidence, annotations, imageWidth, imageHeight, numSlices, timeSpentMs } = req.body;
-    if (!Array.isArray(annotations)) return res.status(400).json({ error: 'annotations must be an array' });
-    await store.saveResponse(pid, scanId, {
-      noTumor: !!noTumor,
-      confidence: Number(confidence) || null,
-      imageWidth,
-      imageHeight,
-      numSlices,
-      timeSpentMs,
-      annotations,
-    });
+    const result = validateResponse(req.body, scansById[scanId].slices.length);
+    if (result.error) return res.status(400).json({ error: result.error });
+    await store.saveResponse(pid, scanId, result.value);
     res.json({ status: 'ok' });
   });
 
@@ -138,11 +127,13 @@ async function main() {
     const pid = cleanId(req.body.pid);
     const p = pid && (await store.getParticipant(pid));
     if (!p) return res.status(404).json({ error: 'Unknown participant' });
-    const missing = p.scans.filter((s) => SCANS_BY_ID[s] && !p.done.includes(s));
+    const missing = p.scans.filter((s) => scansById[s] && !p.done.includes(s));
     if (missing.length) return res.status(400).json({ error: 'Not all scans annotated' });
     await store.complete(pid);
-    res.json({ redirect: `https://app.prolific.com/submissions/complete?cc=${encodeURIComponent(COMPLETION_CODE)}` });
+    res.json({ redirect: `https://app.prolific.com/submissions/complete?cc=${encodeURIComponent(completionCode)}` });
   });
+
+  const requireAdmin = adminAuth(adminPassword);
 
   // Full raw data, including every freehand point.
   app.get('/admin/export.json', requireAdmin, async (req, res) => {
@@ -160,7 +151,7 @@ async function main() {
     for (const r of await store.exportAll()) {
       const d = r.data;
       const base = [r.pid, r.study_id, r.session_id, r.scan_id, d.noTumor, d.confidence, d.timeSpentMs, d.imageWidth, d.imageHeight, d.numSlices];
-      const anns = d.annotations.length ? d.annotations : [null];
+      const anns = Array.isArray(d.annotations) && d.annotations.length ? d.annotations : [null];
       anns.forEach((a, i) => {
         const g = a ? summarize(a) : {};
         const row = a
@@ -174,14 +165,38 @@ async function main() {
 
   app.get('/healthz', (req, res) => res.send('ok'));
 
+  return app;
+}
+
+async function main() {
+  const PORT = process.env.PORT || 3000;
+  const completionCode = process.env.PROLIFIC_COMPLETION_CODE || 'REPLACE_ME';
+  const scansPerParticipant = parseInt(process.env.SCANS_PER_PARTICIPANT || '5', 10);
+  const scans = discoverScans(path.join(__dirname, 'public', 'scans'));
+
+  const store = createStore();
+  await store.init();
+
+  const app = createApp({
+    store,
+    scans,
+    completionCode,
+    adminPassword: process.env.ADMIN_PASSWORD || '',
+    scansPerParticipant,
+  });
+
   app.listen(PORT, () => {
-    console.log(`Listening on :${PORT} | storage: ${store.kind} | ${SCANS.length} scans | ${SCANS_PER_PARTICIPANT} per participant`);
-    if (!SCANS.length) console.warn('No scans found in public/scans. Run `npm run demo-scans` or add your own.');
-    if (COMPLETION_CODE === 'REPLACE_ME') console.warn('PROLIFIC_COMPLETION_CODE is not set.');
+    console.log(`Listening on :${PORT} | storage: ${store.kind} | ${scans.length} scans | ${scansPerParticipant} per participant`);
+    if (!scans.length) console.warn('No scans found in public/scans. Run `npm run demo-scans` or add your own.');
+    if (completionCode === 'REPLACE_ME') console.warn('PROLIFIC_COMPLETION_CODE is not set.');
   });
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
+
+module.exports = { createApp, discoverScans, summarize, csvCell };

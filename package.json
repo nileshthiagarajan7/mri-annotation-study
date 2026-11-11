@@ -6,10 +6,11 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "demo-scans": "node scripts/make-demo-scans.js"
+    "demo-scans": "node scripts/make-demo-scans.js",
+    "test": "node --test \"test/**/*.test.js\""
   },
   "engines": {
-    "node": ">=18"
+    "node": "24.x"
   },
   "dependencies": {
     "express": "^4.21.2",

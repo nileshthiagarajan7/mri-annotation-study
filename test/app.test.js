@@ -1,0 +1,265 @@
+const { describe, it, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+const { BACKENDS, startServer, fakeScans, adminHeader, submission } = require('./helpers');
+
+// Minimal RFC 4180 parser so the tests check the CSV the way a spreadsheet would read it.
+function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') (cell += '"'), i++;
+      else if (c === '"') quoted = false;
+      else cell += c;
+    } else if (c === '"') quoted = true;
+    else if (c === ',') row.push(cell), (cell = '');
+    else if (c === '\n') row.push(cell), rows.push(row), (row = []), (cell = '');
+    else cell += c;
+  }
+  row.push(cell);
+  rows.push(row);
+  const [header, ...data] = rows;
+  return data.map((r) => Object.fromEntries(header.map((h, i) => [h, r[i]])));
+}
+
+async function finishAll(t, pid) {
+  const start = await t.post('/api/start', { pid });
+  for (const scan of start.body.scans) {
+    const r = await t.post('/api/annotation', submission(pid, scan.id));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+  }
+  return start.body.scans;
+}
+
+for (const backend of BACKENDS) {
+  describe(`[${backend.name}]`, () => {
+    let t;
+    beforeEach(async () => {
+      t = await startServer({ backend });
+    });
+    afterEach(async () => {
+      await t.close();
+    });
+
+    describe('assignment', () => {
+      it('assigns SCANS_PER_PARTICIPANT distinct scans', async () => {
+        const r = await t.post('/api/start', { pid: 'P1', studyId: 'S', sessionId: 'X' });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.scans.length, 3);
+        assert.equal(new Set(r.body.scans.map((s) => s.id)).size, 3);
+        assert.deepEqual(r.body.done, []);
+        for (const s of r.body.scans) assert.equal(s.slices.length, 10);
+      });
+
+      it('keeps coverage balanced across participants', async () => {
+        // 8 scans x 3 per participant; after 8 participants every scan has exactly 3 assignments.
+        for (let i = 0; i < 8; i++) await t.post('/api/start', { pid: `P${i}` });
+        const counts = await t.store.assignmentCounts();
+        assert.deepEqual(Object.values(counts).sort(), Array(8).fill(3));
+      });
+
+      it('handles a participant asking for more scans than exist', async () => {
+        await t.close();
+        t = await startServer({ backend, scans: fakeScans(2), scansPerParticipant: 5 });
+        const r = await t.post('/api/start', { pid: 'P1' });
+        assert.equal(r.body.scans.length, 2);
+      });
+
+      it('requires a participant ID', async () => {
+        assert.equal((await t.post('/api/start', {})).status, 400);
+        assert.equal((await t.post('/api/start', { pid: '   ' })).status, 400);
+        assert.equal((await t.post('/api/start', { pid: 42 })).status, 400);
+      });
+    });
+
+    describe('resuming', () => {
+      it('returns the same scans and progress on a second visit', async () => {
+        const first = await t.post('/api/start', { pid: 'P1' });
+        await t.post('/api/annotation', submission('P1', first.body.scans[0].id));
+        const second = await t.post('/api/start', { pid: 'P1' });
+        assert.deepEqual(second.body.scans, first.body.scans);
+        assert.deepEqual(second.body.done, [first.body.scans[0].id]);
+      });
+
+      it('reports completed participants as completed', async () => {
+        await finishAll(t, 'P1');
+        await t.post('/api/complete', { pid: 'P1' });
+        assert.deepEqual((await t.post('/api/start', { pid: 'P1' })).body, { status: 'completed' });
+      });
+
+      it('creates one participant when two starts race', async () => {
+        const [a, b] = await Promise.all([t.post('/api/start', { pid: 'P1' }), t.post('/api/start', { pid: 'P1' })]);
+        assert.deepEqual(a.body.scans, b.body.scans);
+      });
+    });
+
+    describe('saving annotations', () => {
+      it('rejects unknown participants and unassigned scans', async () => {
+        const start = await t.post('/api/start', { pid: 'P1' });
+        const assigned = new Set(start.body.scans.map((s) => s.id));
+        const other = t.scans.find((s) => !assigned.has(s.id)).id;
+
+        assert.equal((await t.post('/api/annotation', submission('NOPE', start.body.scans[0].id))).status, 404);
+        assert.equal((await t.post('/api/annotation', submission('P1', other))).status, 400);
+      });
+
+      it('overwrites an earlier answer for the same scan', async () => {
+        const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
+        await t.post('/api/annotation', submission('P1', scanId, { confidence: 2 }));
+        await t.post('/api/annotation', submission('P1', scanId, { confidence: 5 }));
+        const rows = await t.store.exportAll();
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].data.confidence, 5);
+      });
+
+      it('rejects saves after completion', async () => {
+        const scans = await finishAll(t, 'P1');
+        await t.post('/api/complete', { pid: 'P1' });
+        assert.equal((await t.post('/api/annotation', submission('P1', scans[0].id))).status, 409);
+      });
+
+      it('stores numSlices from the server, not the client', async () => {
+        const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
+        await t.post('/api/annotation', submission('P1', scanId, { numSlices: 999 }));
+        assert.equal((await t.store.exportAll())[0].data.numSlices, 10);
+      });
+
+      it('drops unexpected fields from annotations', async () => {
+        const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
+        const ann = { type: 'circle', cx: 5, cy: 6, r: 7, slice: 0, color: '#fff', size: 2, evil: 'x'.repeat(1000) };
+        await t.post('/api/annotation', submission('P1', scanId, { annotations: [ann] }));
+        assert.equal((await t.store.exportAll())[0].data.annotations[0].evil, undefined);
+      });
+
+      const bad = {
+        'freehand with no points': { annotations: [{ type: 'freehand', slice: 0 }] },
+        'freehand with empty points': { annotations: [{ type: 'freehand', points: [], slice: 0 }] },
+        'non-numeric point': { annotations: [{ type: 'freehand', points: [['a', 1]], slice: 0 }] },
+        'slice out of range': { annotations: [{ type: 'circle', cx: 1, cy: 1, r: 3, slice: 10 }] },
+        'negative slice': { annotations: [{ type: 'circle', cx: 1, cy: 1, r: 3, slice: -1 }] },
+        'unknown type': { annotations: [{ type: 'polygon', slice: 0 }] },
+        'circle missing radius': { annotations: [{ type: 'circle', cx: 1, cy: 1, slice: 0 }] },
+        'rect with negative width': { annotations: [{ type: 'rect', x: 1, y: 1, w: -3, h: 3, slice: 0 }] },
+        'null annotation': { annotations: [null] },
+        'annotations not an array': { annotations: 'nope' },
+        'confidence 0': { confidence: 0 },
+        'confidence 6': { confidence: 6 },
+        'confidence missing': { confidence: undefined },
+        'noTumor with marks': { noTumor: true },
+        'no marks and not noTumor': { annotations: [] },
+        'zero image width': { imageWidth: 0 },
+      };
+      for (const [name, overrides] of Object.entries(bad)) {
+        it(`rejects ${name}`, async () => {
+          const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
+          const r = await t.post('/api/annotation', submission('P1', scanId, overrides));
+          assert.equal(r.status, 400, JSON.stringify(r.body));
+          assert.equal((await t.store.exportAll()).length, 0);
+        });
+      }
+    });
+
+    describe('completion', () => {
+      it('is blocked until every scan is annotated', async () => {
+        const start = await t.post('/api/start', { pid: 'P1' });
+        await t.post('/api/annotation', submission('P1', start.body.scans[0].id));
+        assert.equal((await t.post('/api/complete', { pid: 'P1' })).status, 400);
+      });
+
+      it('returns the Prolific redirect with the completion code', async () => {
+        await finishAll(t, 'P1');
+        const r = await t.post('/api/complete', { pid: 'P1' });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.redirect, 'https://app.prolific.com/submissions/complete?cc=CODE123');
+      });
+
+      it('rejects unknown participants', async () => {
+        assert.equal((await t.post('/api/complete', { pid: 'NOPE' })).status, 404);
+      });
+    });
+
+    describe('admin exports', () => {
+      it('requires the admin password', async () => {
+        for (const url of ['/admin/export.csv', '/admin/export.json']) {
+          assert.equal((await t.get(url)).status, 401);
+          assert.equal((await t.get(url, adminHeader('wrong'))).status, 401);
+          assert.equal((await t.get(url, adminHeader('sëcret-pw'))).status, 401); // same length, multibyte
+          assert.equal((await t.get(url, adminHeader())).status, 200);
+        }
+      });
+
+      it('is disabled when no admin password is set', async () => {
+        await t.close();
+        t = await startServer({ backend, adminPassword: '' });
+        assert.equal((await t.get('/admin/export.csv', { Authorization: 'Basic ' + Buffer.from('a:').toString('base64') })).status, 401);
+      });
+
+      it('writes correct geometry for each annotation type', async () => {
+        const scanId = (await t.post('/api/start', { pid: 'P1', studyId: 'S1', sessionId: 'X1' })).body.scans[0].id;
+        await t.post('/api/annotation', submission('P1', scanId, {
+          annotations: [
+            { type: 'rect', x: 10, y: 20, w: 30, h: 40, slice: 7, color: '#ff3b30', size: 3 },
+            { type: 'circle', cx: 100, cy: 50, r: 10, slice: 3, color: '#00ff00', size: 2 },
+            { type: 'freehand', points: [[0, 0], [10, 0], [10, 10], [0, 10]], slice: 0, color: '#0000ff', size: 5 },
+          ],
+        }));
+
+        const rows = parseCsv(await (await t.get('/admin/export.csv', adminHeader())).text());
+        assert.equal(rows.length, 3);
+        const [rect, circle, free] = rows;
+
+        assert.equal(rect.pid, 'P1');
+        assert.equal(rect.study_id, 'S1');
+        assert.equal(rect.scan_id, scanId);
+        assert.equal(rect.confidence, '4');
+        assert.equal(rect.type, 'rect');
+        assert.equal(rect.z_slice, '7');
+        assert.deepEqual([rect.centroid_x, rect.centroid_y, rect.bbox_x0, rect.bbox_y0, rect.bbox_x1, rect.bbox_y1], ['25', '40', '10', '20', '40', '60']);
+
+        assert.equal(circle.z_slice, '3');
+        assert.deepEqual([circle.centroid_x, circle.centroid_y, circle.bbox_x0, circle.bbox_y0, circle.bbox_x1, circle.bbox_y1], ['100', '50', '90', '40', '110', '60']);
+
+        assert.equal(free.z_slice, '0');
+        assert.deepEqual([free.centroid_x, free.centroid_y, free.bbox_x0, free.bbox_y0, free.bbox_x1, free.bbox_y1], ['5', '5', '0', '0', '10', '10']);
+        assert.deepEqual(JSON.parse(free.geometry_json).points, [[0, 0], [10, 0], [10, 10], [0, 10]]);
+      });
+
+      it('writes one empty-geometry row for "no tumor"', async () => {
+        const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
+        await t.post('/api/annotation', submission('P1', scanId, { noTumor: true, annotations: [] }));
+        const rows = parseCsv(await (await t.get('/admin/export.csv', adminHeader())).text());
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].no_tumor, 'true');
+        assert.equal(rows[0].type, '');
+        assert.equal(rows[0].centroid_x, '');
+      });
+
+      it('escapes commas, quotes and newlines', async () => {
+        const pid = 'P,"1"\nx';
+        const scanId = (await t.post('/api/start', { pid, studyId: 'a,b' })).body.scans[0].id;
+        await t.post('/api/annotation', submission(pid, scanId));
+        const rows = parseCsv(await (await t.get('/admin/export.csv', adminHeader())).text());
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].pid, pid);
+        assert.equal(rows[0].study_id, 'a,b');
+      });
+
+      it('exports full raw data as JSON', async () => {
+        await finishAll(t, 'P1');
+        await t.post('/api/complete', { pid: 'P1' });
+        const data = await (await t.get('/admin/export.json', adminHeader())).json();
+        assert.equal(data.length, 3);
+        assert.ok(data.every((r) => r.pid === 'P1' && r.completed_at));
+      });
+    });
+
+    it('serves /healthz', async () => {
+      const res = await t.get('/healthz');
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), 'ok');
+    });
+  });
+}

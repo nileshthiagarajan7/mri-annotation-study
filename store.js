@@ -78,6 +78,10 @@ function createPgStore(url) {
       );
       return rows;
     },
+
+    async close() {
+      await pool.end();
+    },
   };
 }
 
@@ -131,11 +135,14 @@ function createFileStore(file) {
         return { ...r, study_id: p.study_id, session_id: p.session_id, started_at: p.started_at, completed_at: p.completed_at };
       });
     },
+
+    async close() {},
   };
 }
 
-module.exports = function createStore() {
-  return process.env.DATABASE_URL
-    ? createPgStore(process.env.DATABASE_URL)
-    : createFileStore(path.join(__dirname, 'data', 'local-db.json'));
+module.exports = function createStore({
+  databaseUrl = process.env.DATABASE_URL,
+  file = path.join(__dirname, 'data', 'local-db.json'),
+} = {}) {
+  return databaseUrl ? createPgStore(databaseUrl) : createFileStore(file);
 };
