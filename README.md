@@ -34,10 +34,10 @@ pip install nibabel numpy pillow
 python scripts/nifti_to_png.py patient42.nii.gz public/scans/scan-042
 ```
 
-This also writes a `meta.json` with the affine matrix, so you can map app coordinates back to voxel and scanner space:
+Use neutral scan IDs like `scan-042`, because participants can see them. The script also writes `scan_meta/scan-042.json` (outside `public/`, so it's never served) with the source file name and affine matrix, which let you map app coordinates back to voxel and scanner space:
 `voxel (i, j, k) = (x, height - 1 - y, z)`, `world = affine @ [i, j, k, 1]`.
 
-Delete `public/scans/demo-*` before launching. **Scans must be fully de-identified.** That means no DICOM headers, no names burned into the image, and defaced head volumes. Anyone with the study link can view them.
+The current test scans are two BraTS-PED cases (`scan_meta/` shows which is which). Their expert segmentations are deliberately not in the repo or in `public/`: never serve ground truth to participants. **Scans must be fully de-identified.** That means no DICOM headers, no names burned into the image, and defaced head volumes. Anyone with the study link can view them.
 
 ## Deploy to Railway
 
