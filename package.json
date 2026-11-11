@@ -1,0 +1,18 @@
+{
+  "name": "mri-annotation-study",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Crowdsourced MRI tumor annotation study for Prolific",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "demo-scans": "node scripts/make-demo-scans.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "pg": "^8.13.1"
+  }
+}

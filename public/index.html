@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scan Annotation Study</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+  <section id="screen-loading" class="screen active"><p>Loading…</p></section>
+
+  <section id="screen-message" class="screen card">
+    <h1 id="msg-title"></h1>
+    <p id="msg-body"></p>
+  </section>
+
+  <section id="screen-consent" class="screen card">
+    <h1>Consent to participate</h1>
+    <!-- TODO: replace with your IRB-approved consent text -->
+    <p>You are invited to take part in a research study. You will view a series of medical scan images and mark any regions you believe show a tumor.</p>
+    <p>The images are fully de-identified. Participation is voluntary and you may stop at any time by closing this window. The study takes about <strong>15 minutes</strong>.</p>
+    <p>Your Prolific ID is recorded so you can be paid; no other personal information is collected.</p>
+    <p>Contact: <em>researcher@example.com</em></p>
+    <div class="actions">
+      <button id="btn-decline" class="secondary">I do not agree</button>
+      <button id="btn-consent">I agree</button>
+    </div>
+  </section>
+
+  <section id="screen-instructions" class="screen card">
+    <h1>Instructions</h1>
+    <ol>
+      <li>Each scan is a stack of images (slices). Scroll through them using the slider, the arrow buttons, your mouse wheel, or the ↑ / ↓ keys.</li>
+      <li>On any slice where you see a tumor, outline or mark it using the <strong>Brush</strong>, <strong>Circle</strong> or <strong>Box</strong> tool. Mark it on every slice where it is visible.</li>
+      <li>If you see no tumor anywhere in the scan, tick <strong>“I don’t see a tumor”</strong>.</li>
+      <li>Rate how confident you are, then click <strong>Save &amp; continue</strong>.</li>
+    </ol>
+    <p class="hint">Use <strong>Undo</strong> or <strong>Clear slice</strong> to fix mistakes.</p>
+    <div class="actions"><button id="btn-begin">Begin</button></div>
+  </section>
+
+  <section id="screen-task" class="screen">
+    <header class="task-header">
+      <strong id="progress"></strong>
+    </header>
+    <div class="task-layout">
+      <aside class="panel tools">
+        <h2>Tools</h2>
+        <div class="tool-group" role="radiogroup" aria-label="Drawing tool">
+          <button class="tool active" data-tool="brush">Brush</button>
+          <button class="tool" data-tool="circle">Circle</button>
+          <button class="tool" data-tool="rect">Box</button>
+        </div>
+        <h2>Color</h2>
+        <div class="swatches">
+          <button class="swatch active" data-color="#ff3b30" style="background:#ff3b30" aria-label="Red"></button>
+          <button class="swatch" data-color="#ffcc00" style="background:#ffcc00" aria-label="Yellow"></button>
+          <button class="swatch" data-color="#34c759" style="background:#34c759" aria-label="Green"></button>
+          <button class="swatch" data-color="#0a84ff" style="background:#0a84ff" aria-label="Blue"></button>
+          <input type="color" id="color-custom" value="#ff3b30" aria-label="Custom color">
+        </div>
+        <h2>Line width</h2>
+        <input type="range" id="size" min="1" max="20" value="3">
+        <h2>Edit</h2>
+        <div class="tool-group">
+          <button id="btn-undo" class="secondary">Undo</button>
+          <button id="btn-clear" class="secondary">Clear slice</button>
+        </div>
+      </aside>
+
+      <div class="viewer">
+        <div class="canvas-wrap"><canvas id="canvas"></canvas></div>
+        <div class="slice-nav" id="slice-nav">
+          <button id="prev-slice" class="secondary" aria-label="Previous slice">◀</button>
+          <input type="range" id="slice" min="0" value="0" aria-label="Slice">
+          <button id="next-slice" class="secondary" aria-label="Next slice">▶</button>
+          <span id="slice-label"></span>
+        </div>
+        <p id="marked-slices" class="hint"></p>
+      </div>
+
+      <aside class="panel answer">
+        <label class="checkbox"><input type="checkbox" id="no-tumor"> I don’t see a tumor in this scan</label>
+        <fieldset>
+          <legend>How confident are you?</legend>
+          <div class="likert">
+            <label><input type="radio" name="confidence" value="1">1</label>
+            <label><input type="radio" name="confidence" value="2">2</label>
+            <label><input type="radio" name="confidence" value="3">3</label>
+            <label><input type="radio" name="confidence" value="4">4</label>
+            <label><input type="radio" name="confidence" value="5">5</label>
+          </div>
+          <div class="likert-ends"><span>Not at all</span><span>Very</span></div>
+        </fieldset>
+        <button id="btn-next">Save &amp; continue</button>
+        <p id="task-error" class="error" role="alert"></p>
+      </aside>
+    </div>
+  </section>
+
+  <section id="screen-done" class="screen card">
+    <h1>Thank you!</h1>
+    <p>Your responses have been saved. Redirecting you to Prolific…</p>
+    <p><a id="done-link" href="#">Click here if you are not redirected.</a></p>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
