@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <defs><filter id="b"><feGaussianBlur stdDeviation="3"/></filter></defs>
-  <rect width="256" height="256" fill="#000"/>
-  <ellipse cx="128" cy="128" rx="63" ry="76" fill="#555" filter="url(#b)"/>
-  <ellipse cx="128" cy="128" rx="54" ry="66" fill="#777" filter="url(#b)"/>
-  <line x1="128" y1="65" x2="128" y2="191" stroke="#444" stroke-width="3" filter="url(#b)"/>
-  
-</svg>
