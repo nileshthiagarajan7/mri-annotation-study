@@ -180,34 +180,60 @@ for (const backend of BACKENDS) {
         const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
         const { slice } = (await t.store.getParticipant('P1')).tasks.find((x) => x.scanId === scanId);
         await t.post('/api/annotation', submission('P1', scanId));
-        const { data } = (await t.store.exportAll())[0];
-        assert.equal(data.slice, slice);
-        assert.equal(data.annotations[0].slice, slice);
+        assert.equal((await t.store.exportAll())[0].data.slice, slice);
       });
 
-      it('drops unexpected fields from annotations', async () => {
+      it('stores the mask, its area and the shapes', async () => {
         const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
-        const ann = { type: 'circle', cx: 5, cy: 6, r: 7, slice: 0, color: '#fff', size: 2, evil: 'x'.repeat(1000) };
-        await t.post('/api/annotation', submission('P1', scanId, { annotations: [ann] }));
-        assert.equal((await t.store.exportAll())[0].data.annotations[0].evil, undefined);
+        await t.post('/api/annotation', submission('P1', scanId));
+        const { data } = (await t.store.exportAll())[0];
+        assert.deepEqual(data.mask, [32, 3, 7, 3, 55]);
+        assert.equal(data.area, 6);
+        assert.deepEqual(data.shapes, [{ type: 'rect', x: 2, y: 3, w: 3, h: 2, counted: true }]);
+      });
+
+      it('drops unexpected fields from shapes', async () => {
+        const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
+        const shapes = [{ type: 'circle', cx: 5, cy: 6, r: 7, counted: false, evil: 'x'.repeat(1000) }];
+        await t.post('/api/annotation', submission('P1', scanId, { shapes }));
+        assert.equal((await t.store.exportAll())[0].data.shapes[0].evil, undefined);
+      });
+
+      it('accepts brush-only answers and "no tumor" with an empty mask', async () => {
+        const [a, b] = (await t.post('/api/start', { pid: 'P1' })).body.scans;
+        assert.equal((await t.post('/api/annotation', submission('P1', a.id, { shapes: [] }))).status, 200);
+        assert.equal((await t.post('/api/annotation', submission('P1', b.id, { noTumor: true, mask: [100], shapes: [] }))).status, 200);
+      });
+
+      it('rejects a mask that does not match the real image size', async () => {
+        await t.close();
+        const scans = fakeScans(1, 3).map((s) => ({ ...s, sizes: s.slices.map(() => ({ width: 240, height: 240 })) }));
+        t = await startServer({ backend, scans, scansPerParticipant: 1 });
+        const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
+        const r = await t.post('/api/annotation', submission('P1', scanId));
+        assert.equal(r.status, 400);
+        assert.match(r.body.error, /size/);
       });
 
       const bad = {
-        'freehand with no points': { annotations: [{ type: 'freehand', slice: 0 }] },
-        'freehand with empty points': { annotations: [{ type: 'freehand', points: [], slice: 0 }] },
-        'non-numeric point': { annotations: [{ type: 'freehand', points: [['a', 1]], slice: 0 }] },
-        'slice other than the one shown': { annotations: [{ type: 'circle', cx: 1, cy: 1, r: 3, slice: 1 }] },
-        'negative slice': { annotations: [{ type: 'circle', cx: 1, cy: 1, r: 3, slice: -1 }] },
-        'unknown type': { annotations: [{ type: 'polygon', slice: 0 }] },
-        'circle missing radius': { annotations: [{ type: 'circle', cx: 1, cy: 1, slice: 0 }] },
-        'rect with negative width': { annotations: [{ type: 'rect', x: 1, y: 1, w: -3, h: 3, slice: 0 }] },
-        'null annotation': { annotations: [null] },
-        'annotations not an array': { annotations: 'nope' },
+        'mask not an array': { mask: 'nope' },
+        'empty mask array': { mask: [] },
+        'mask with negative run': { mask: [-1, 101] },
+        'mask with fractional run': { mask: [32.5, 67.5] },
+        'mask too short for the image': { mask: [32, 3, 7, 3, 54] },
+        'mask too long for the image': { mask: [32, 3, 7, 3, 56] },
+        'mask with only zeros and not noTumor': { mask: [100], shapes: [] },
+        'shapes not an array': { shapes: 'nope' },
+        'shape without counted flag': { shapes: [{ type: 'rect', x: 2, y: 3, w: 3, h: 2 }] },
+        'unknown shape type': { shapes: [{ type: 'polygon', counted: true }] },
+        'circle missing radius': { shapes: [{ type: 'circle', cx: 1, cy: 1, counted: true }] },
+        'box with negative width': { shapes: [{ type: 'rect', x: 1, y: 1, w: -3, h: 3, counted: true }] },
+        'null shape': { shapes: [null] },
         'confidence 0': { confidence: 0 },
         'confidence 6': { confidence: 6 },
         'confidence missing': { confidence: undefined },
-        'noTumor with marks': { noTumor: true },
-        'no marks and not noTumor': { annotations: [] },
+        'noTumor with marked pixels': { noTumor: true, shapes: [] },
+        'noTumor with shapes': { noTumor: true, mask: [100] },
         'zero image width': { imageWidth: 0 },
       };
       for (const [name, overrides] of Object.entries(bad)) {
@@ -255,47 +281,54 @@ for (const backend of BACKENDS) {
         assert.equal((await t.get('/admin/export.csv', { Authorization: 'Basic ' + Buffer.from('a:').toString('base64') })).status, 401);
       });
 
-      it('writes correct geometry for each annotation type', async () => {
+      it('writes one row per answer with mask area, centroid and bounding box', async () => {
         const scanId = (await t.post('/api/start', { pid: 'P1', studyId: 'S1', sessionId: 'X1' })).body.scans[0].id;
         const z = String((await t.store.getParticipant('P1')).tasks.find((x) => x.scanId === scanId).slice);
-        await t.post('/api/annotation', submission('P1', scanId, {
-          annotations: [
-            { type: 'rect', x: 10, y: 20, w: 30, h: 40, slice: 0, color: '#ff3b30', size: 3 },
-            { type: 'circle', cx: 100, cy: 50, r: 10, slice: 0, color: '#00ff00', size: 2 },
-            { type: 'freehand', points: [[0, 0], [10, 0], [10, 10], [0, 10]], slice: 0, color: '#0000ff', size: 5 },
-          ],
-        }));
+        await t.post('/api/annotation', submission('P1', scanId));
 
         const rows = parseCsv(await (await t.get('/admin/export.csv', adminHeader())).text());
-        assert.equal(rows.length, 3);
-        const [rect, circle, free] = rows;
-
-        assert.equal(rect.pid, 'P1');
-        assert.equal(rect.study_id, 'S1');
-        assert.equal(rect.scan_id, scanId);
-        assert.equal(rect.confidence, '4');
-        assert.equal(rect.type, 'rect');
-        assert.equal(rect.z_slice, z);
-        assert.deepEqual([rect.centroid_x, rect.centroid_y, rect.bbox_x0, rect.bbox_y0, rect.bbox_x1, rect.bbox_y1], ['25', '40', '10', '20', '40', '60']);
-
-        assert.equal(circle.z_slice, z);
-        assert.deepEqual([circle.centroid_x, circle.centroid_y, circle.bbox_x0, circle.bbox_y0, circle.bbox_x1, circle.bbox_y1], ['100', '50', '90', '40', '110', '60']);
-
-        assert.equal(free.z_slice, z);
-        assert.deepEqual([free.centroid_x, free.centroid_y, free.bbox_x0, free.bbox_y0, free.bbox_x1, free.bbox_y1], ['5', '5', '0', '0', '10', '10']);
-        assert.deepEqual(JSON.parse(free.geometry_json).points, [[0, 0], [10, 0], [10, 10], [0, 10]]);
+        assert.equal(rows.length, 1);
+        const [r] = rows;
+        assert.equal(r.pid, 'P1');
+        assert.equal(r.study_id, 'S1');
+        assert.equal(r.scan_id, scanId);
+        assert.equal(r.z_slice, z);
+        assert.equal(r.confidence, '4');
+        assert.equal(r.num_slices, '10');
+        // Block x 2..4, y 3..4: area 6, centroid (3, 3.5), inclusive bbox (2,3)-(4,4).
+        assert.deepEqual([r.area_px, r.centroid_x, r.centroid_y, r.bbox_x0, r.bbox_y0, r.bbox_x1, r.bbox_y1], ['6', '3', '3.5', '2', '3', '4', '4']);
+        assert.equal(r.mask_rle, '32 3 7 3 55');
+        assert.deepEqual(JSON.parse(r.shapes_json), [{ type: 'rect', x: 2, y: 3, w: 3, h: 2, counted: true }]);
       });
 
-      it('writes one empty-geometry row for "no tumor"', async () => {
+      it('handles a mask that starts with marked pixels', async () => {
         const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
-        await t.post('/api/annotation', submission('P1', scanId, { noTumor: true, annotations: [] }));
+        await t.post('/api/annotation', submission('P1', scanId, { mask: [0, 2, 98], shapes: [] }));
+        const [r] = parseCsv(await (await t.get('/admin/export.csv', adminHeader())).text());
+        assert.deepEqual([r.area_px, r.centroid_x, r.centroid_y, r.bbox_x0, r.bbox_x1], ['2', '0.5', '0', '0', '1']);
+      });
+
+      it('writes an empty-geometry row for "no tumor" with the slice filled in', async () => {
+        const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
+        await t.post('/api/annotation', submission('P1', scanId, { noTumor: true, mask: [100], shapes: [] }));
         const z = String((await t.store.getParticipant('P1')).tasks.find((x) => x.scanId === scanId).slice);
         const rows = parseCsv(await (await t.get('/admin/export.csv', adminHeader())).text());
         assert.equal(rows.length, 1);
         assert.equal(rows[0].no_tumor, 'true');
-        assert.equal(rows[0].z_slice, z, 'no-tumor rows still say which slice was shown');
-        assert.equal(rows[0].type, '');
+        assert.equal(rows[0].z_slice, z);
+        assert.equal(rows[0].area_px, '0');
         assert.equal(rows[0].centroid_x, '');
+      });
+
+      it('still exports answers saved in the old shapes-only format', async () => {
+        const scanId = (await t.post('/api/start', { pid: 'OLD' })).body.scans[0].id;
+        const annotations = [{ type: 'circle', cx: 118, cy: 98.1, r: 12, slice: 77 }];
+        await t.store.saveResponse('OLD', scanId, { noTumor: false, confidence: 5, imageWidth: 240, imageHeight: 240, numSlices: 155, annotations });
+        const res = await t.get('/admin/export.csv', adminHeader());
+        assert.equal(res.status, 200);
+        const [r] = parseCsv(await res.text());
+        assert.equal(r.area_px, '');
+        assert.deepEqual(JSON.parse(r.shapes_json), annotations);
       });
 
       it('escapes commas, quotes and newlines', async () => {

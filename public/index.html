@@ -32,11 +32,18 @@
     <h1>Instructions</h1>
     <ol>
       <li>You will see one brain scan image at a time.</li>
-      <li>If you see a tumor, outline or mark it using the <strong>Brush</strong>, <strong>Circle</strong> or <strong>Box</strong> tool.</li>
+      <li>If you see a tumor, mark it:
+        <ul>
+          <li><strong>Brush</strong>: paint over the tumor to colour it in.</li>
+          <li><strong>Circle</strong> or <strong>Box</strong>: draw a shape around it. Drag the middle of a shape to move it, or a handle to resize it.</li>
+        </ul>
+      </li>
+      <li>The <strong>shaded red area is exactly what we record</strong> as tumor.</li>
+      <li>If you brush inside a circle or box, only your brushing counts. The shape becomes a dashed guide.</li>
       <li>If you see no tumor in the image, tick <strong>“I don’t see a tumor”</strong>.</li>
       <li>Rate how confident you are, then click <strong>Save &amp; continue</strong>.</li>
     </ol>
-    <p class="hint">To move a circle or box, select the <strong>Circle</strong> or <strong>Box</strong> tool and drag the shape. Use <strong>Undo</strong> or <strong>Clear</strong> to fix mistakes.</p>
+    <p class="hint">The <strong>Eraser</strong> removes brushing. Click a shape’s outline with it to delete the shape. <strong>Undo</strong> (or Ctrl/⌘+Z) and <strong>Clear</strong> fix mistakes.</p>
     <div class="actions"><button id="btn-begin">Begin</button></div>
   </section>
 
@@ -49,19 +56,12 @@
         <h2>Tools</h2>
         <div class="tool-group" role="radiogroup" aria-label="Drawing tool">
           <button class="tool active" data-tool="brush">Brush</button>
+          <button class="tool" data-tool="eraser">Eraser</button>
           <button class="tool" data-tool="circle">Circle</button>
           <button class="tool" data-tool="rect">Box</button>
         </div>
-        <h2>Color</h2>
-        <div class="swatches">
-          <button class="swatch active" data-color="#ff3b30" style="background:#ff3b30" aria-label="Red"></button>
-          <button class="swatch" data-color="#ffcc00" style="background:#ffcc00" aria-label="Yellow"></button>
-          <button class="swatch" data-color="#34c759" style="background:#34c759" aria-label="Green"></button>
-          <button class="swatch" data-color="#0a84ff" style="background:#0a84ff" aria-label="Blue"></button>
-          <input type="color" id="color-custom" value="#ff3b30" aria-label="Custom color">
-        </div>
-        <h2>Line width</h2>
-        <input type="range" id="size" min="1" max="20" value="3">
+        <h2>Brush size</h2>
+        <input type="range" id="size" min="2" max="30" value="6" aria-label="Brush and eraser size">
         <h2>Edit</h2>
         <div class="tool-group">
           <button id="btn-undo" class="secondary">Undo</button>
@@ -71,13 +71,7 @@
 
       <div class="viewer">
         <div class="canvas-wrap"><canvas id="canvas"></canvas></div>
-        <div class="slice-nav" id="slice-nav">
-          <button id="prev-slice" class="secondary" aria-label="Previous slice">◀</button>
-          <input type="range" id="slice" min="0" value="0" aria-label="Slice">
-          <button id="next-slice" class="secondary" aria-label="Next slice">▶</button>
-          <span id="slice-label"></span>
-        </div>
-        <p id="marked-slices" class="hint"></p>
+        <p class="hint">Shaded red = what will be recorded as tumor.</p>
       </div>
 
       <aside class="panel answer">

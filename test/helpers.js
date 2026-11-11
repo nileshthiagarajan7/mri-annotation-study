@@ -58,18 +58,20 @@ async function startServer({ backend, scans = fakeScans(8), ...opts }) {
 
 const adminHeader = (pw = 'secret-pw') => ({ Authorization: 'Basic ' + Buffer.from(`admin:${pw}`).toString('base64') });
 
-// A valid submission for a scan: a single box. Participants see one image, so marks are on slice 0.
+// A valid submission: a 10x10 image whose mask marks a 3x2 block at x 2..4, y 3..4
+// (pixel indices 32-34 and 42-44), drawn as one counted box.
 function submission(pid, scanId, overrides = {}) {
   return {
     pid,
     scanId,
     noTumor: false,
     confidence: 4,
-    imageWidth: 256,
-    imageHeight: 256,
+    imageWidth: 10,
+    imageHeight: 10,
     numSlices: 10,
     timeSpentMs: 12345,
-    annotations: [{ type: 'rect', x: 10, y: 20, w: 30, h: 40, slice: 0, color: '#ff3b30', size: 3, t: 500 }],
+    mask: [32, 3, 7, 3, 55],
+    shapes: [{ type: 'rect', x: 2, y: 3, w: 3, h: 2, counted: true }],
     ...overrides,
   };
 }
