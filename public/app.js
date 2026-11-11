@@ -173,7 +173,8 @@
     $('slice').value = state.slice;
     $('slice-label').textContent = `Slice ${state.slice + 1} / ${state.images.length}`;
     const marked = [...new Set(state.annotations.map((a) => a.slice + 1))].sort((a, b) => a - b);
-    $('marked-slices').textContent = marked.length ? `Marks on slice(s): ${marked.join(', ')}` : 'No marks yet.';
+    if (state.images.length === 1) $('marked-slices').textContent = '';
+    else $('marked-slices').textContent = marked.length ? `Marks on slice(s): ${marked.join(', ')}` : 'No marks yet.';
   }
 
   function setSlice(i) {
@@ -334,7 +335,7 @@
 
   $('no-tumor').addEventListener('change', (e) => {
     if (!e.target.checked || !state.annotations.length) return;
-    if (confirm('This will remove all marks you made on this scan. Continue?')) {
+    if (confirm('This will remove all marks you made on this image. Continue?')) {
       state.annotations = [];
       state.history = [];
       render();

@@ -58,7 +58,7 @@ async function startServer({ backend, scans = fakeScans(8), ...opts }) {
 
 const adminHeader = (pw = 'secret-pw') => ({ Authorization: 'Basic ' + Buffer.from(`admin:${pw}`).toString('base64') });
 
-// A valid submission for a scan, defaulting to a single box on slice 2.
+// A valid submission for a scan: a single box. Participants see one image, so marks are on slice 0.
 function submission(pid, scanId, overrides = {}) {
   return {
     pid,
@@ -69,7 +69,7 @@ function submission(pid, scanId, overrides = {}) {
     imageHeight: 256,
     numSlices: 10,
     timeSpentMs: 12345,
-    annotations: [{ type: 'rect', x: 10, y: 20, w: 30, h: 40, slice: 2, color: '#ff3b30', size: 3, t: 500 }],
+    annotations: [{ type: 'rect', x: 10, y: 20, w: 30, h: 40, slice: 0, color: '#ff3b30', size: 3, t: 500 }],
     ...overrides,
   };
 }

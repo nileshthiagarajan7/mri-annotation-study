@@ -45,20 +45,69 @@ for (const backend of BACKENDS) {
     });
 
     describe('assignment', () => {
-      it('assigns SCANS_PER_PARTICIPANT distinct scans', async () => {
+      it('assigns one slice from each of SCANS_PER_PARTICIPANT distinct scans', async () => {
         const r = await t.post('/api/start', { pid: 'P1', studyId: 'S', sessionId: 'X' });
         assert.equal(r.status, 200);
         assert.equal(r.body.scans.length, 3);
         assert.equal(new Set(r.body.scans.map((s) => s.id)).size, 3);
         assert.deepEqual(r.body.done, []);
-        for (const s of r.body.scans) assert.equal(s.slices.length, 10);
+        const { tasks } = await t.store.getParticipant('P1');
+        for (const s of r.body.scans) {
+          const task = tasks.find((x) => x.scanId === s.id);
+          assert.deepEqual(s.slices, [t.scans.find((x) => x.id === s.id).slices[task.slice]], 'only the assigned slice is sent');
+        }
       });
 
-      it('keeps coverage balanced across participants', async () => {
-        // 8 scans x 3 per participant; after 8 participants every scan has exactly 3 assignments.
+      it('covers every slice once before any slice gets a second person', async () => {
+        await t.close();
+        t = await startServer({ backend, scans: fakeScans(2, 3), scansPerParticipant: 2 });
+        const seen = new Set();
+        for (let i = 0; i < 3; i++) {
+          await t.post('/api/start', { pid: `P${i}` });
+          for (const x of (await t.store.getParticipant(`P${i}`)).tasks) seen.add(`${x.scanId}#${x.slice}`);
+        }
+        assert.equal(seen.size, 6, 'all 6 (scan, slice) pairs assigned once');
+        await t.post('/api/start', { pid: 'P3' });
+        assert.deepEqual(Object.values(await t.store.coverage(60_000)).sort(), [1, 1, 1, 1, 2, 2]);
+      });
+
+      it('never gives two simultaneous participants the same slice', async () => {
+        await t.close();
+        t = await startServer({ backend, scans: fakeScans(1, 20), scansPerParticipant: 1 });
+        await Promise.all(Array.from({ length: 20 }, (_, i) => t.post('/api/start', { pid: `P${i}` })));
+        const slices = [];
+        for (let i = 0; i < 20; i++) slices.push((await t.store.getParticipant(`P${i}`)).tasks[0].slice);
+        assert.equal(new Set(slices).size, 20);
+      });
+
+      it('holds a slice for someone still working on it', async () => {
+        await t.close();
+        t = await startServer({ backend, scans: fakeScans(1, 2), scansPerParticipant: 1 });
+        await t.post('/api/start', { pid: 'A' });
+        await t.post('/api/start', { pid: 'B' });
+        const [a, b] = [(await t.store.getParticipant('A')).tasks[0].slice, (await t.store.getParticipant('B')).tasks[0].slice];
+        assert.notEqual(a, b);
+      });
+
+      it('releases an abandoned slice after the reservation expires, but keeps saved ones', async () => {
+        await t.close();
+        t = await startServer({ backend, scans: fakeScans(1, 2), scansPerParticipant: 1, reservationMs: 0 });
+        const a = await t.post('/api/start', { pid: 'A' });
+        await t.post('/api/annotation', submission('A', a.body.scans[0].id)); // A saved: stays covered
+        await t.post('/api/start', { pid: 'B' }); // B gets the other slice, then abandons
+        const sliceA = (await t.store.getParticipant('A')).tasks[0].slice;
+        const sliceB = (await t.store.getParticipant('B')).tasks[0].slice;
+        assert.notEqual(sliceB, sliceA);
+        await t.post('/api/start', { pid: 'C' });
+        assert.equal((await t.store.getParticipant('C')).tasks[0].slice, sliceB);
+      });
+
+      it('balances which scans people get', async () => {
+        // 8 scans x 3 per participant; after 8 participants every scan has exactly 3 people.
         for (let i = 0; i < 8; i++) await t.post('/api/start', { pid: `P${i}` });
-        const counts = await t.store.assignmentCounts();
-        assert.deepEqual(Object.values(counts).sort(), Array(8).fill(3));
+        const perScan = {};
+        for (let i = 0; i < 8; i++) for (const x of (await t.store.getParticipant(`P${i}`)).tasks) perScan[x.scanId] = (perScan[x.scanId] || 0) + 1;
+        assert.deepEqual(Object.values(perScan), Array(8).fill(3));
       });
 
       it('handles a participant asking for more scans than exist', async () => {
@@ -127,6 +176,15 @@ for (const backend of BACKENDS) {
         assert.equal((await t.store.exportAll())[0].data.numSlices, 10);
       });
 
+      it('records the real slice index of the image the participant saw', async () => {
+        const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
+        const { slice } = (await t.store.getParticipant('P1')).tasks.find((x) => x.scanId === scanId);
+        await t.post('/api/annotation', submission('P1', scanId));
+        const { data } = (await t.store.exportAll())[0];
+        assert.equal(data.slice, slice);
+        assert.equal(data.annotations[0].slice, slice);
+      });
+
       it('drops unexpected fields from annotations', async () => {
         const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
         const ann = { type: 'circle', cx: 5, cy: 6, r: 7, slice: 0, color: '#fff', size: 2, evil: 'x'.repeat(1000) };
@@ -138,7 +196,7 @@ for (const backend of BACKENDS) {
         'freehand with no points': { annotations: [{ type: 'freehand', slice: 0 }] },
         'freehand with empty points': { annotations: [{ type: 'freehand', points: [], slice: 0 }] },
         'non-numeric point': { annotations: [{ type: 'freehand', points: [['a', 1]], slice: 0 }] },
-        'slice out of range': { annotations: [{ type: 'circle', cx: 1, cy: 1, r: 3, slice: 10 }] },
+        'slice other than the one shown': { annotations: [{ type: 'circle', cx: 1, cy: 1, r: 3, slice: 1 }] },
         'negative slice': { annotations: [{ type: 'circle', cx: 1, cy: 1, r: 3, slice: -1 }] },
         'unknown type': { annotations: [{ type: 'polygon', slice: 0 }] },
         'circle missing radius': { annotations: [{ type: 'circle', cx: 1, cy: 1, slice: 0 }] },
@@ -199,10 +257,11 @@ for (const backend of BACKENDS) {
 
       it('writes correct geometry for each annotation type', async () => {
         const scanId = (await t.post('/api/start', { pid: 'P1', studyId: 'S1', sessionId: 'X1' })).body.scans[0].id;
+        const z = String((await t.store.getParticipant('P1')).tasks.find((x) => x.scanId === scanId).slice);
         await t.post('/api/annotation', submission('P1', scanId, {
           annotations: [
-            { type: 'rect', x: 10, y: 20, w: 30, h: 40, slice: 7, color: '#ff3b30', size: 3 },
-            { type: 'circle', cx: 100, cy: 50, r: 10, slice: 3, color: '#00ff00', size: 2 },
+            { type: 'rect', x: 10, y: 20, w: 30, h: 40, slice: 0, color: '#ff3b30', size: 3 },
+            { type: 'circle', cx: 100, cy: 50, r: 10, slice: 0, color: '#00ff00', size: 2 },
             { type: 'freehand', points: [[0, 0], [10, 0], [10, 10], [0, 10]], slice: 0, color: '#0000ff', size: 5 },
           ],
         }));
@@ -216,13 +275,13 @@ for (const backend of BACKENDS) {
         assert.equal(rect.scan_id, scanId);
         assert.equal(rect.confidence, '4');
         assert.equal(rect.type, 'rect');
-        assert.equal(rect.z_slice, '7');
+        assert.equal(rect.z_slice, z);
         assert.deepEqual([rect.centroid_x, rect.centroid_y, rect.bbox_x0, rect.bbox_y0, rect.bbox_x1, rect.bbox_y1], ['25', '40', '10', '20', '40', '60']);
 
-        assert.equal(circle.z_slice, '3');
+        assert.equal(circle.z_slice, z);
         assert.deepEqual([circle.centroid_x, circle.centroid_y, circle.bbox_x0, circle.bbox_y0, circle.bbox_x1, circle.bbox_y1], ['100', '50', '90', '40', '110', '60']);
 
-        assert.equal(free.z_slice, '0');
+        assert.equal(free.z_slice, z);
         assert.deepEqual([free.centroid_x, free.centroid_y, free.bbox_x0, free.bbox_y0, free.bbox_x1, free.bbox_y1], ['5', '5', '0', '0', '10', '10']);
         assert.deepEqual(JSON.parse(free.geometry_json).points, [[0, 0], [10, 0], [10, 10], [0, 10]]);
       });
@@ -230,9 +289,11 @@ for (const backend of BACKENDS) {
       it('writes one empty-geometry row for "no tumor"', async () => {
         const scanId = (await t.post('/api/start', { pid: 'P1' })).body.scans[0].id;
         await t.post('/api/annotation', submission('P1', scanId, { noTumor: true, annotations: [] }));
+        const z = String((await t.store.getParticipant('P1')).tasks.find((x) => x.scanId === scanId).slice);
         const rows = parseCsv(await (await t.get('/admin/export.csv', adminHeader())).text());
         assert.equal(rows.length, 1);
         assert.equal(rows[0].no_tumor, 'true');
+        assert.equal(rows[0].z_slice, z, 'no-tumor rows still say which slice was shown');
         assert.equal(rows[0].type, '');
         assert.equal(rows[0].centroid_x, '');
       });

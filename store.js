@@ -1,6 +1,12 @@
 // Storage layer: Postgres when DATABASE_URL is set (Railway), otherwise a local JSON file for development.
+//
+// Each participant has a list of tasks, one per scan: { scanId, slice }. "Coverage" of a (scan, slice)
+// pair is how many participants either already saved an answer for it, or were assigned it within the
+// last `reservationMs` and may still be working on it. New participants get the least-covered pairs.
 const fs = require('fs');
 const path = require('path');
+
+const taskKey = (scanId, slice) => `${scanId}#${slice}`;
 
 function createPgStore(url) {
   const { Pool } = require('pg');
@@ -8,6 +14,13 @@ function createPgStore(url) {
     connectionString: url,
     ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false,
   });
+
+  async function getParticipant(pid, db = pool) {
+    const { rows } = await db.query('SELECT * FROM participants WHERE pid = $1', [pid]);
+    if (!rows.length) return null;
+    const done = await db.query('SELECT scan_id FROM responses WHERE pid = $1', [pid]);
+    return { ...rows[0], tasks: rows[0].tasks || [], done: done.rows.map((r) => r.scan_id) };
+  }
 
   return {
     kind: 'postgres',
@@ -23,6 +36,7 @@ function createPgStore(url) {
           started_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
           completed_at TIMESTAMPTZ
         );
+        ALTER TABLE participants ADD COLUMN IF NOT EXISTS tasks JSONB;
         CREATE TABLE IF NOT EXISTS responses (
           pid        TEXT NOT NULL REFERENCES participants(pid),
           scan_id    TEXT NOT NULL,
@@ -33,28 +47,43 @@ function createPgStore(url) {
       `);
     },
 
-    async getParticipant(pid) {
-      const { rows } = await pool.query('SELECT * FROM participants WHERE pid = $1', [pid]);
-      if (!rows.length) return null;
-      const done = await pool.query('SELECT scan_id FROM responses WHERE pid = $1', [pid]);
-      return { ...rows[0], done: done.rows.map((r) => r.scan_id) };
+    getParticipant: (pid) => getParticipant(pid),
+
+    async coverage(reservationMs, db = pool) {
+      const { rows } = await db.query(
+        `SELECT t->>'scanId' AS scan_id, (t->>'slice')::int AS slice, count(*)::int AS n
+         FROM participants p, jsonb_array_elements(p.tasks) AS t
+         WHERE p.tasks IS NOT NULL
+           AND (EXISTS (SELECT 1 FROM responses r WHERE r.pid = p.pid AND r.scan_id = t->>'scanId')
+                OR p.started_at > now() - make_interval(secs => $1::double precision / 1000))
+         GROUP BY 1, 2`,
+        [reservationMs]
+      );
+      return Object.fromEntries(rows.map((r) => [taskKey(r.scan_id, r.slice), r.n]));
     },
 
-    async createParticipant(p) {
-      await pool.query(
-        `INSERT INTO participants (pid, study_id, session_id, scans, user_agent)
-         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (pid) DO NOTHING`,
-        [p.pid, p.study_id, p.session_id, JSON.stringify(p.scans), p.user_agent]
-      );
-    },
-
-    // How many participants have been assigned each scan, for balanced assignment.
-    async assignmentCounts() {
-      const { rows } = await pool.query(
-        `SELECT s AS scan_id, count(*)::int AS n
-         FROM participants, jsonb_array_elements_text(scans) AS s GROUP BY s`
-      );
-      return Object.fromEntries(rows.map((r) => [r.scan_id, r.n]));
+    // Reads coverage and inserts the participant under one lock, so two people starting at the
+    // same moment can't be handed the same slice.
+    async createParticipant(p, chooseTasks, reservationMs) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(724001)');
+        if (!(await getParticipant(p.pid, client))) {
+          const tasks = chooseTasks(await this.coverage(reservationMs, client));
+          await client.query(
+            `INSERT INTO participants (pid, study_id, session_id, scans, tasks, user_agent)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [p.pid, p.study_id, p.session_id, JSON.stringify(tasks.map((t) => t.scanId)), JSON.stringify(tasks), p.user_agent]
+          );
+        }
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
     },
 
     async saveResponse(pid, scanId, data) {
@@ -91,6 +120,20 @@ function createFileStore(file) {
   if (fs.existsSync(file)) db = JSON.parse(fs.readFileSync(file, 'utf8'));
   const save = () => fs.writeFileSync(file, JSON.stringify(db, null, 2));
   const key = (pid, scanId) => `${pid}::${scanId}`;
+  const hasResponse = (pid, scanId) => Boolean(db.responses[key(pid, scanId)]);
+
+  function coverageSync(reservationMs) {
+    const cutoff = Date.now() - reservationMs;
+    const counts = {};
+    for (const p of Object.values(db.participants)) {
+      const recent = Date.parse(p.started_at) > cutoff;
+      for (const t of p.tasks || []) {
+        const k = taskKey(t.scanId, t.slice);
+        if (recent || hasResponse(p.pid, t.scanId)) counts[k] = (counts[k] || 0) + 1;
+      }
+    }
+    return counts;
+  }
 
   return {
     kind: `file (${file})`,
@@ -101,19 +144,17 @@ function createFileStore(file) {
       const p = db.participants[pid];
       if (!p) return null;
       const done = Object.values(db.responses).filter((r) => r.pid === pid).map((r) => r.scan_id);
-      return { ...p, done };
+      return { ...p, tasks: p.tasks || [], done };
     },
 
-    async createParticipant(p) {
+    coverage: async (reservationMs) => coverageSync(reservationMs),
+
+    // No await between reading coverage and writing, so concurrent requests can't interleave.
+    async createParticipant(p, chooseTasks, reservationMs) {
       if (db.participants[p.pid]) return;
-      db.participants[p.pid] = { ...p, started_at: new Date().toISOString(), completed_at: null };
+      const tasks = chooseTasks(coverageSync(reservationMs));
+      db.participants[p.pid] = { ...p, scans: tasks.map((t) => t.scanId), tasks, started_at: new Date().toISOString(), completed_at: null };
       save();
-    },
-
-    async assignmentCounts() {
-      const counts = {};
-      for (const p of Object.values(db.participants)) for (const s of p.scans) counts[s] = (counts[s] || 0) + 1;
-      return counts;
     },
 
     async saveResponse(pid, scanId, data) {
@@ -146,3 +187,5 @@ module.exports = function createStore({
 } = {}) {
   return databaseUrl ? createPgStore(databaseUrl) : createFileStore(file);
 };
+
+module.exports.taskKey = taskKey;

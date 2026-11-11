@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const createStore = require('./store');
+const { taskKey } = createStore;
 const { validateResponse } = require('./validate');
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|svg)$/i;
@@ -71,17 +72,32 @@ function csvCell(v) {
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-function createApp({ store, scans, completionCode = 'REPLACE_ME', adminPassword = '', scansPerParticipant = 5 }) {
+function createApp({
+  store,
+  scans,
+  completionCode = 'REPLACE_ME',
+  adminPassword = '',
+  scansPerParticipant = 5,
+  reservationMs = 120 * 60 * 1000,
+}) {
   const scansById = Object.fromEntries(scans.map((s) => [s.id, s]));
 
-  // Give each participant the least-assigned scans (random tie-break) so coverage stays even.
-  async function assignScans() {
-    const counts = await store.assignmentCounts();
-    const picked = shuffle(scans.map((s) => s.id))
-      .sort((a, b) => (counts[a] || 0) - (counts[b] || 0))
-      .slice(0, scansPerParticipant);
-    return shuffle(picked);
+  // Each participant gets one slice from each of up to `scansPerParticipant` scans. Slices are handed
+  // out least-covered first (see store.coverage), so every slice of a scan gets one person before any
+  // slice gets a second. Scans whose least-covered slice is least covered go first. Ties are random.
+  function chooseTasks(coverage) {
+    const options = shuffle(scans).map((scan) => {
+      const counts = scan.slices.map((_, z) => coverage[taskKey(scan.id, z)] || 0);
+      const min = Math.min(...counts);
+      const total = counts.reduce((a, b) => a + b, 0);
+      const candidates = counts.flatMap((n, z) => (n === min ? [z] : []));
+      return { scanId: scan.id, min, total, slice: candidates[crypto.randomInt(candidates.length)] };
+    });
+    options.sort((a, b) => a.min - b.min || a.total - b.total);
+    return shuffle(options.slice(0, scansPerParticipant).map(({ scanId, slice }) => ({ scanId, slice })));
   }
+
+  const taskFor = (p, scanId) => p.tasks.find((t) => t.scanId === scanId && scansById[scanId]?.slices[t.slice]);
 
   const app = express();
   app.use(express.json({ limit: '5mb' }));
@@ -94,16 +110,22 @@ function createApp({ store, scans, completionCode = 'REPLACE_ME', adminPassword 
     let p = await store.getParticipant(pid);
     if (p?.completed_at) return res.json({ status: 'completed' });
     if (!p) {
-      await store.createParticipant({
-        pid,
-        study_id: cleanId(req.body.studyId),
-        session_id: cleanId(req.body.sessionId),
-        scans: await assignScans(),
-        user_agent: (req.headers['user-agent'] || '').slice(0, 512),
-      });
+      await store.createParticipant(
+        {
+          pid,
+          study_id: cleanId(req.body.studyId),
+          session_id: cleanId(req.body.sessionId),
+          user_agent: (req.headers['user-agent'] || '').slice(0, 512),
+        },
+        chooseTasks,
+        reservationMs
+      );
       p = await store.getParticipant(pid);
     }
-    const assigned = p.scans.map((id) => scansById[id]).filter(Boolean);
+    // The client only ever receives the one slice it should annotate for each scan.
+    const assigned = p.tasks
+      .filter((t) => taskFor(p, t.scanId))
+      .map((t) => ({ id: t.scanId, slices: [scansById[t.scanId].slices[t.slice]] }));
     res.json({ status: 'ok', scans: assigned, done: p.done });
   });
 
@@ -112,14 +134,20 @@ function createApp({ store, scans, completionCode = 'REPLACE_ME', adminPassword 
     const scanId = cleanId(req.body.scanId);
     const p = pid && (await store.getParticipant(pid));
     if (!p) return res.status(404).json({ error: 'Unknown participant' });
-    if (!p.scans.includes(scanId) || !scansById[scanId]) {
-      return res.status(400).json({ error: 'Scan not assigned to participant' });
-    }
+    const task = taskFor(p, scanId);
+    if (!task) return res.status(400).json({ error: 'Scan not assigned to participant' });
     if (p.completed_at) return res.status(409).json({ error: 'Already completed' });
 
-    const result = validateResponse(req.body, scansById[scanId].slices.length);
+    // The participant sees a single image, so marks arrive on slice 0. Store the real slice index.
+    const result = validateResponse(req.body, 1);
     if (result.error) return res.status(400).json({ error: result.error });
-    await store.saveResponse(pid, scanId, result.value);
+    const value = {
+      ...result.value,
+      slice: task.slice,
+      numSlices: scansById[scanId].slices.length,
+      annotations: result.value.annotations.map((a) => ({ ...a, slice: task.slice })),
+    };
+    await store.saveResponse(pid, scanId, value);
     res.json({ status: 'ok' });
   });
 
@@ -127,7 +155,7 @@ function createApp({ store, scans, completionCode = 'REPLACE_ME', adminPassword 
     const pid = cleanId(req.body.pid);
     const p = pid && (await store.getParticipant(pid));
     if (!p) return res.status(404).json({ error: 'Unknown participant' });
-    const missing = p.scans.filter((s) => scansById[s] && !p.done.includes(s));
+    const missing = p.tasks.filter((t) => taskFor(p, t.scanId) && !p.done.includes(t.scanId));
     if (missing.length) return res.status(400).json({ error: 'Not all scans annotated' });
     await store.complete(pid);
     res.json({ redirect: `https://app.prolific.com/submissions/complete?cc=${encodeURIComponent(completionCode)}` });
@@ -141,6 +169,7 @@ function createApp({ store, scans, completionCode = 'REPLACE_ME', adminPassword 
   });
 
   // One row per annotation (or one row per scan marked "no tumor"), with centroid x/y and slice z.
+  // z_slice is the slice the participant was shown, so "no tumor" rows have it too.
   app.get('/admin/export.csv', requireAdmin, async (req, res) => {
     const header = [
       'pid', 'study_id', 'session_id', 'scan_id', 'no_tumor', 'confidence', 'time_spent_ms',
@@ -156,7 +185,7 @@ function createApp({ store, scans, completionCode = 'REPLACE_ME', adminPassword 
         const g = a ? summarize(a) : {};
         const row = a
           ? [...base, i, a.type, a.color, a.size, a.slice, g.cx, g.cy, g.x0, g.y0, g.x1, g.y1, JSON.stringify(a), r.created_at]
-          : [...base, '', '', '', '', '', '', '', '', '', '', '', '', r.created_at];
+          : [...base, '', '', '', '', d.slice, '', '', '', '', '', '', '', r.created_at];
         lines.push(row.map(csvCell).join(','));
       });
     }
@@ -172,6 +201,7 @@ async function main() {
   const PORT = process.env.PORT || 3000;
   const completionCode = process.env.PROLIFIC_COMPLETION_CODE || 'REPLACE_ME';
   const scansPerParticipant = parseInt(process.env.SCANS_PER_PARTICIPANT || '5', 10);
+  const reservationMinutes = parseFloat(process.env.SLICE_RESERVATION_MINUTES || '120');
   const scans = discoverScans(path.join(__dirname, 'public', 'scans'));
 
   const store = createStore();
@@ -183,6 +213,7 @@ async function main() {
     completionCode,
     adminPassword: process.env.ADMIN_PASSWORD || '',
     scansPerParticipant,
+    reservationMs: reservationMinutes * 60 * 1000,
   });
 
   app.listen(PORT, () => {
